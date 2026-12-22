@@ -1,3 +1,15 @@
+## 1.2.0
+
+* Fixed: documents with `DateTime` values, e.g. a `serverTS` field after its
+  first sync, could not be pushed. They are sent as epoch milliseconds.
+* Fixed: a request made offline could block the sync pass without a limit. The
+  new `timeout` (30 s) ends it.
+* Fixed: a missing `.indexOn` rule was reported as `transient`, like an outage.
+  It is `permanent` now.
+* A push checks first whether somebody else changed the child, and reports
+  `PushStatus.conflict` instead of overwriting it. This costs one read per
+  pushed child.
+
 ## 1.1.0
 
 * The sync adapter stamps `updatedAt` with the server time on every push.

@@ -1,6 +1,9 @@
+import 'dart:async';
 import 'dart:io';
 
 import 'package:ds_easy_db_firebase_realtime/ds_easy_db_firebase_realtime.dart';
+import 'package:ds_easy_db_firebase_realtime/src/realtime_sync_support.dart'
+    show isPushConflict;
 import 'package:ds_sync_contract/ds_sync_contract.dart';
 import 'package:firebase_core/firebase_core.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -152,5 +155,111 @@ void main() {
         isTrue,
       );
     });
+  });
+
+  test('toRealtimeValue sends DateTime as epoch milliseconds', () {
+    final time = DateTime.utc(2026, 6, 1);
+    final millis = time.millisecondsSinceEpoch;
+    expect(
+      toRealtimeValue({
+        'a': time,
+        'b': {'c': time},
+        'd': [time, 'x'],
+        'e': null,
+      }),
+      {
+        'a': millis,
+        'b': {'c': millis},
+        'd': [millis, 'x'],
+        'e': null,
+      },
+    );
+  });
+
+  test('a timeout counts as unreachable', () {
+    final error = mapRealtimeError(TimeoutException('x'), StackTrace.empty);
+    expect(error.kind, SyncErrorKind.transient);
+  });
+
+  group('isPushConflict', () {
+    final seen = RemoteAnchor(updatedAt: DateTime.utc(2026, 6, 1));
+    final newer = DateTime.utc(2026, 6, 2);
+
+    test('an unchanged record may be written and deleted', () {
+      for (final isDelete in [true, false]) {
+        expect(
+          isPushConflict(
+            base: seen,
+            remoteExists: true,
+            remoteUpdatedAt: seen.updatedAt,
+            isDelete: isDelete,
+          ),
+          isFalse,
+        );
+      }
+    });
+
+    test('a record changed since then is a conflict', () {
+      for (final base in [seen, null]) {
+        expect(
+          isPushConflict(
+            base: base,
+            remoteExists: true,
+            remoteUpdatedAt: newer,
+            isDelete: false,
+          ),
+          isTrue,
+        );
+      }
+    });
+
+    test('a new record is created', () {
+      expect(
+        isPushConflict(base: null, remoteExists: false, isDelete: false),
+        isFalse,
+      );
+    });
+
+    test('an edit of a removed record is a conflict, a delete is not', () {
+      expect(
+        isPushConflict(base: seen, remoteExists: false, isDelete: false),
+        isTrue,
+      );
+      expect(
+        isPushConflict(base: seen, remoteExists: false, isDelete: true),
+        isFalse,
+      );
+    });
+
+    test('with soft-deletes a removed record can be written again', () {
+      expect(
+        isPushConflict(
+          base: seen,
+          remoteExists: false,
+          isDelete: false,
+          softDeletes: true,
+        ),
+        isFalse,
+      );
+      expect(
+        isPushConflict(
+          base: null,
+          remoteExists: true,
+          remoteDeleted: true,
+          remoteUpdatedAt: newer,
+          isDelete: false,
+          softDeletes: true,
+        ),
+        isFalse,
+      );
+    });
+  });
+
+  test('a missing index is not mistaken for an outage', () {
+    final error = mapRealtimeError(
+      FirebaseException(plugin: 'database', code: 'index-not-defined'),
+      StackTrace.empty,
+    );
+    expect(error.kind, SyncErrorKind.permanent);
   });
 }
