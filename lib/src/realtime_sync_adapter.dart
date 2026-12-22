@@ -31,6 +31,19 @@ import 'realtime_sync_support.dart';
 /// the app does not have to write it. Children written past the adapter need
 /// the field as well, or delta pulls will not see them.
 ///
+/// ## Conflicts and connectivity
+///
+/// Before a push, the adapter reads every affected child and compares it with
+/// [PushItem.baseAnchor]. A child changed by somebody else is reported as
+/// [PushStatus.conflict] instead of being overwritten. The check and the write
+/// are two requests, so a change landing in the moment between them is still
+/// overwritten.
+///
+/// Every request is limited by [timeout]: the SDK would otherwise wait for the
+/// connection to return and block the sync pass.
+///
+/// `DateTime` values are sent as epoch milliseconds.
+///
 /// A removed child cannot appear in any query, so
 /// [SyncCapabilities.supportsDeltaDeletes] is only true when [deletedField] is
 /// configured — that is, when the tree marks deletions with a flag instead of
@@ -43,6 +56,7 @@ class RealtimeSyncAdapter implements SyncRemoteAdapter {
     this.deletedField,
     this.pageSize = 200,
     this.fetchAnchorsAfterPush = true,
+    this.timeout = const Duration(seconds: 30),
   })  : _database = database,
         assert(pageSize > 0, 'pageSize must be positive');
 
@@ -51,7 +65,7 @@ class RealtimeSyncAdapter implements SyncRemoteAdapter {
   /// The child field holding the server timestamp deltas are ordered by.
   ///
   /// Must be listed under `.indexOn` in the security rules, or the backend
-  /// sorts client-side and the delta query loses its point.
+  /// rejects the pull ([SyncErrorKind.permanent]).
   final String updatedAtField;
 
   /// Optional boolean field marking a child as remotely deleted.
@@ -69,6 +83,9 @@ class RealtimeSyncAdapter implements SyncRemoteAdapter {
   /// without this read the pushed records carry no conflict anchor until the
   /// next pull.
   final bool fetchAnchorsAfterPush;
+
+  /// How long a single request may take before it counts as unreachable.
+  final Duration timeout;
 
   FirebaseDatabase get _db => _database ?? FirebaseDatabase.instance;
 
@@ -104,7 +121,8 @@ class RealtimeSyncAdapter implements SyncRemoteAdapter {
         query = query.startAfter(true);
       }
 
-      final snapshot = await query.limitToFirst(pageSize).get();
+      final snapshot =
+          await query.limitToFirst(pageSize).get().timeout(timeout);
       if (!snapshot.exists) {
         return DeltaResult(nextCursor: cursor);
       }
@@ -162,10 +180,16 @@ class RealtimeSyncAdapter implements SyncRemoteAdapter {
   Future<List<PushResult>> pushBatch(List<PushItem> items) async {
     if (items.isEmpty) return const <PushResult>[];
 
+    final conflicts = <String>{};
     try {
+      final current = await _read(items);
       final updates = <String, Object?>{};
       for (final item in items) {
-        final path = '${item.collection}/${item.id}';
+        final path = _path(item);
+        if (_isConflict(item, current[path])) {
+          conflicts.add(path);
+          continue;
+        }
         if (item.isDelete) {
           final flagField = deletedField;
           if (flagField == null) {
@@ -185,7 +209,9 @@ class RealtimeSyncAdapter implements SyncRemoteAdapter {
         };
       }
 
-      await _db.ref().update(updates);
+      if (updates.isNotEmpty) {
+        await _db.ref().update(updates).timeout(timeout);
+      }
     } catch (error, stackTrace) {
       // A multi-path update is atomic: on failure nothing landed, and the
       // uniform status tells the engine to keep every record dirty.
@@ -207,7 +233,10 @@ class RealtimeSyncAdapter implements SyncRemoteAdapter {
     // until the next pull refreshes it.
     Map<String, RemoteAnchor> anchors;
     try {
-      anchors = await _readBackAnchors(items);
+      anchors = await _readBackAnchors([
+        for (final item in items)
+          if (!conflicts.contains(_path(item))) item,
+      ]);
     } catch (_) {
       anchors = const <String, RemoteAnchor>{};
     }
@@ -216,10 +245,41 @@ class RealtimeSyncAdapter implements SyncRemoteAdapter {
       for (final item in items)
         PushResult(
           id: item.id,
-          status: PushStatus.success,
-          newAnchor: anchors['${item.collection}/${item.id}'],
+          status: conflicts.contains(_path(item))
+              ? PushStatus.conflict
+              : PushStatus.success,
+          newAnchor: anchors[_path(item)],
         ),
     ];
+  }
+
+  /// Keyed by path: one batch may contain the same id in two collections.
+  static String _path(PushItem item) => '${item.collection}/${item.id}';
+
+  bool _isConflict(PushItem item, Object? remote) {
+    final flagField = deletedField;
+    final data = asDocument(remote);
+    return isPushConflict(
+      base: item.baseAnchor,
+      remoteExists: remote != null,
+      remoteDeleted: flagField != null && data?[flagField] == true,
+      remoteUpdatedAt: data == null
+          ? null
+          : realtimeAnchorFrom(data, updatedAtField).updatedAt,
+      isDelete: item.isDelete,
+      softDeletes: flagField != null,
+    );
+  }
+
+  /// The current values of [items], keyed by path.
+  Future<Map<String, Object?>> _read(Iterable<PushItem> items) async {
+    final paths = [for (final item in items) _path(item)];
+    final snapshots = await Future.wait([
+      for (final path in paths) _db.ref(path).get().timeout(timeout),
+    ]);
+    return <String, Object?>{
+      for (var i = 0; i < paths.length; i++) paths[i]: snapshots[i].value,
+    };
   }
 
   Future<Map<String, RemoteAnchor>> _readBackAnchors(
@@ -227,15 +287,15 @@ class RealtimeSyncAdapter implements SyncRemoteAdapter {
   ) async {
     if (!fetchAnchorsAfterPush) return const <String, RemoteAnchor>{};
 
+    final written = await _read([
+      for (final item in items)
+        if (!item.isDelete || deletedField != null) item,
+    ]);
     final anchors = <String, RemoteAnchor>{};
-    for (final item in items) {
-      if (item.isDelete && deletedField == null) continue;
-      final snapshot = await _db.ref('${item.collection}/${item.id}').get();
-      final data = asDocument(snapshot.value);
+    for (final entry in written.entries) {
+      final data = asDocument(entry.value);
       if (data == null) continue;
-      // Keyed by path: one batch may contain the same id in two collections.
-      anchors['${item.collection}/${item.id}'] =
-          realtimeAnchorFrom(data, updatedAtField);
+      anchors[entry.key] = realtimeAnchorFrom(data, updatedAtField);
     }
     return anchors;
   }
@@ -245,7 +305,7 @@ class RealtimeSyncAdapter implements SyncRemoteAdapter {
       for (final entry in data.entries)
         entry.key: entry.value == DatabaseRepository.serverTS
             ? ServerValue.timestamp
-            : entry.value,
+            : toRealtimeValue(entry.value),
     };
   }
 }

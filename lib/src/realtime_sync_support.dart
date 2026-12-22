@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:io';
 
 import 'package:firebase_core/firebase_core.dart';
@@ -72,7 +73,9 @@ SyncError mapRealtimeError(Object error, StackTrace stackTrace) {
     );
   }
 
-  if (error is SocketException || error is HttpException) {
+  if (error is SocketException ||
+      error is HttpException ||
+      error is TimeoutException) {
     return SyncError(
       SyncErrorKind.transient,
       message: 'The backend could not be reached.',
@@ -114,6 +117,9 @@ SyncErrorKind _kindForCode(String code) {
     case 'invalid-token':
       return SyncErrorKind.unauthorized;
 
+    // The security rules lack `.indexOn` for the delta field. Only the
+    // developer can fix that, so it must not look like an outage.
+    case 'index-not-defined':
     case 'write-canceled':
       return SyncErrorKind.permanent;
 
@@ -162,4 +168,46 @@ RemoteAnchor realtimeAnchorFrom(
     return RemoteAnchor(updatedAt: DateTime.tryParse(raw)?.toUtc());
   }
   return const RemoteAnchor();
+}
+
+/// Converts [value] into something the Realtime Database can store.
+///
+/// It knows JSON values only and rejects a `DateTime`. The local cache does
+/// contain them — for `serverTS` fields and for the server time written back
+/// after a push — so they are sent as epoch milliseconds, the same form
+/// `ServerValue.timestamp` resolves to.
+Object? toRealtimeValue(Object? value) {
+  if (value is DateTime) return value.millisecondsSinceEpoch;
+  if (value is Map) {
+    return <String, Object?>{
+      for (final entry in value.entries)
+        entry.key.toString(): toRealtimeValue(entry.value),
+    };
+  }
+  if (value is List) return value.map(toRealtimeValue).toList();
+  return value;
+}
+
+/// Whether the remote record is in another state than the one a push is based
+/// on, so that writing it would silently overwrite somebody else's change.
+///
+/// [base] is the anchor the engine last saw, `null` for a record it has never
+/// synced. [remoteDeleted] says that the record carries the soft-delete flag,
+/// [softDeletes] that the collection uses one at all.
+bool isPushConflict({
+  required RemoteAnchor? base,
+  required bool remoteExists,
+  required bool isDelete,
+  bool remoteDeleted = false,
+  bool softDeletes = false,
+  DateTime? remoteUpdatedAt,
+}) {
+  if (!remoteExists) {
+    // Already gone: a delete has nothing left to do. An edit collides with
+    // that removal — unless the collection soft-deletes. Then nobody will ever
+    // report a removed record, and the only way forward is to write it again.
+    return !isDelete && base != null && !softDeletes;
+  }
+  if (remoteDeleted && (isDelete || base == null)) return false;
+  return remoteUpdatedAt != base?.updatedAt;
 }
